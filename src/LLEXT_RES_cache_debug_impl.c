@@ -10,7 +10,7 @@
  * @file
  * @brief SNI native functions exposing cache statistics and clear operations to Managed Code.
  * @author MicroEJ Developer Team
- * @version 1.0.0
+ * @version 1.1.0
  */
 
 #include <sni.h>

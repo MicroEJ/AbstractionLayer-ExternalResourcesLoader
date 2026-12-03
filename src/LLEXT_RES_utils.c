@@ -10,7 +10,7 @@
  * @file
  * @brief Utility functions for the LLEXT_RES external resource loader.
  * @author MicroEJ Developer Team
- * @version 1.0.0
+ * @version 1.1.0
  */
 
 /* -----------------------------------------------------------------------------
@@ -57,6 +57,8 @@ void LLEXT_RES_utils_initialize_resources(void) {
 		llext_res_g_resources[i].in_use = LLEXT_RES_SLOT_FREE;
 		llext_res_g_resources[i].file_size = 0;
 		llext_res_g_resources[i].virtual_pos = 0;
+		llext_res_g_resources[i].last_entry = NULL;
+		llext_res_g_resources[i].last_key = 0U;
 	}
 	llext_res_g_initialized = true;
 }

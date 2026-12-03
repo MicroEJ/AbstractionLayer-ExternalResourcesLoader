@@ -8,7 +8,7 @@
  * @file
  * @brief LRU cache data structures and API declarations for external resource loader.
  * @author MicroEJ Developer Team
- * @version 1.0.0
+ * @version 1.1.0
  */
 
 #ifndef LLEXT_RES_CACHE_H
@@ -52,14 +52,30 @@ struct llext_res_cache_stats {
 
 #endif /* LLEXT_RES_CACHE_ENABLE_STATS */
 
+/** Alignment in bytes of the data of every cache entry.
+ * 32 bytes is the data cache line size of the Cortex-M7 and Cortex-M33 cores. A file system driver can then transfer
+ * a block by DMA straight into an entry, with no bounce buffer and no cache maintenance on a line shared with another
+ * variable. */
+#define CACHE_ENTRY_DATA_ALIGNMENT 32u
+
+/** Aligns the declared object on CACHE_ENTRY_DATA_ALIGNMENT bytes. */
+#if defined(__GNUC__) || defined(__ICCARM__)
+#define CACHE_ENTRY_DATA_ALIGNED __attribute__((aligned(CACHE_ENTRY_DATA_ALIGNMENT)))
+#else
+#define CACHE_ENTRY_DATA_ALIGNED _Alignas(CACHE_ENTRY_DATA_ALIGNMENT)
+#endif
+
 /**
  * @brief A cache entry for llext_res_cache
+ *
+ * The data is the first member, so the alignment of the entry is the alignment of its data. The compiler pads the
+ * entry to a multiple of CACHE_ENTRY_DATA_ALIGNMENT, so the data of every entry of an array is aligned too.
  */
 struct llext_res_cache_entry {
+	/** The data stored */
+	CACHE_ENTRY_DATA_ALIGNED unsigned char data[LLEXT_RES_CACHE_ENTRY_DATA_SIZE];
 	/** The key identifying the entry */
 	llext_res_cache_entry_key key;
-	/** The data stored */
-	unsigned char data[LLEXT_RES_CACHE_ENTRY_DATA_SIZE];
 	/** Size of the data stored */
 	size_t size;
 	/** Logical timestamp of last access (higher = more recent) */
@@ -93,6 +109,9 @@ struct llext_res_cache {
 
 /** Mask for extracting resource ID portion of cache key (upper 8 bits) */
 #define CACHE_KEY_RESOURCE_MASK ((uintptr_t)0xFF000000u)
+
+/** Mask for extracting the block-aligned offset portion of cache key (lower 24 bits) */
+#define CACHE_KEY_OFFSET_MASK ((uintptr_t)0x00FFFFFFu)
 
 /* Compile-time check: CACHE_BLOCK_SIZE must be a power of 2 */
 /* cppcheck-suppress misra-c2012-2.5 ; compile-time assertion macro used only at definition */
@@ -163,6 +182,47 @@ struct llext_res_cache_entry *LLEXT_RES_CACHE_get(struct llext_res_cache *cache,
  */
 struct llext_res_cache_entry *LLEXT_RES_CACHE_put(struct llext_res_cache *cache, llext_res_cache_entry_key key,
                                                   const void *data, size_t size);
+
+/**
+ * @brief Records an access to an entry found without LLEXT_RES_CACHE_get(), as LLEXT_RES_CACHE_get() does for the
+ * entry it returns.
+ *
+ * Updates the LRU timestamp of the entry, so that an entry read through a remembered pointer is not evicted as if it
+ * was unused, and counts a hit.
+ *
+ * @param[in] cache the cache structure
+ * @param[in] entry an entry of the cache that holds data
+ */
+void LLEXT_RES_CACHE_touch(struct llext_res_cache *cache, struct llext_res_cache_entry *entry);
+
+/**
+ * @brief Gives the cache entry that will store the data of a key, so that the caller can fill it in place.
+ *
+ * Selects the entry that already holds the key, else an empty entry, else the least recently used entry. The entry is
+ * emptied before it is returned: until LLEXT_RES_CACHE_commit() is called, no entry holds the key. A caller that
+ * cannot fill the entry does not call LLEXT_RES_CACHE_commit(), and the entry stays empty.
+ *
+ * Use this function instead of LLEXT_RES_CACHE_put() to read a block straight into the cache, with no intermediate
+ * buffer and no copy.
+ *
+ * @param[in] cache the cache structure
+ * @param[in] key the key under which the data will be stored
+ * @return a pointer to the empty cache entry. Its data member can receive up to LLEXT_RES_CACHE_ENTRY_DATA_SIZE bytes.
+ */
+struct llext_res_cache_entry *LLEXT_RES_CACHE_reserve(struct llext_res_cache *cache, llext_res_cache_entry_key key);
+
+/**
+ * @brief Makes the data written into an entry given by LLEXT_RES_CACHE_reserve() available to LLEXT_RES_CACHE_get().
+ *
+ * @param[in] cache the cache structure
+ * @param[in] entry the entry given by LLEXT_RES_CACHE_reserve()
+ * @param[in] key the key given to LLEXT_RES_CACHE_reserve()
+ * @param[in] size the number of bytes written into the data of the entry
+ * @return the entry, or NULL if size is larger than LLEXT_RES_CACHE_ENTRY_DATA_SIZE. The entry then stays empty.
+ */
+struct llext_res_cache_entry *LLEXT_RES_CACHE_commit(struct llext_res_cache *cache,
+                                                     struct llext_res_cache_entry *entry,
+                                                     llext_res_cache_entry_key key, size_t size);
 
 /**
  * @brief Invalidates all cache entries matching a key prefix

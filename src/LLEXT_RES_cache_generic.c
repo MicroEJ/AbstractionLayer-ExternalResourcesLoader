@@ -8,7 +8,7 @@
  * @file
  * @brief Reusable LRU cache engine with key/value store and eviction.
  * @author MicroEJ Developer Team
- * @version 1.0.0
+ * @version 1.1.0
  */
 
 /*
@@ -100,10 +100,7 @@ struct llext_res_cache_entry *LLEXT_RES_CACHE_get(struct llext_res_cache *cache,
 
 	/* Update the last access timestamp (LRU) and statistics. */
 	if (NULL != ret) {
-		ret->last_access = get_next_access_timestamp(cache);
-#if defined(LLEXT_RES_CACHE_ENABLE_STATS)
-		cache->stats.hits++;
-#endif
+		LLEXT_RES_CACHE_touch(cache, ret);
 	} else {
 #if defined(LLEXT_RES_CACHE_ENABLE_STATS)
 		cache->stats.misses++;
@@ -113,61 +110,85 @@ struct llext_res_cache_entry *LLEXT_RES_CACHE_get(struct llext_res_cache *cache,
 	return ret;
 }
 
-struct llext_res_cache_entry *LLEXT_RES_CACHE_put(struct llext_res_cache *cache, llext_res_cache_entry_key key,
-                                                  const void *data, size_t size) {
-	struct llext_res_cache_entry *ret = NULL;
+void LLEXT_RES_CACHE_touch(struct llext_res_cache *cache, struct llext_res_cache_entry *entry) {
+	entry->last_access = get_next_access_timestamp(cache);
 #if defined(LLEXT_RES_CACHE_ENABLE_STATS)
-	bool evicted = false;
+	cache->stats.hits++;
 #endif
+}
 
-	if (size <= (size_t)LLEXT_RES_CACHE_ENTRY_DATA_SIZE) {
-		/* First, search for an existing entry with the same key (to update in place).
-		 * This must be done before looking for empty slots to avoid duplicating
-		 * data when an empty slot appears before the matching entry. */
+struct llext_res_cache_entry *LLEXT_RES_CACHE_reserve(struct llext_res_cache *cache, llext_res_cache_entry_key key) {
+	struct llext_res_cache_entry *ret = NULL;
+
+	/* First, search for an existing entry with the same key (to update in place).
+	 * This must be done before looking for empty slots to avoid duplicating
+	 * data when an empty slot appears before the matching entry. */
+	for (uint32_t i = 0u; i < (uint32_t)LLEXT_RES_CACHE_MAX_ENTRIES; i++) {
+		if (cache->entries[i].key == key) {
+			ret = &cache->entries[i];
+			break;
+		}
+	}
+
+	/* If no existing entry was found, use the first empty slot. */
+	if (NULL == ret) {
 		for (uint32_t i = 0u; i < (uint32_t)LLEXT_RES_CACHE_MAX_ENTRIES; i++) {
-			if (cache->entries[i].key == key) {
+			if (EMPTY_CACHE_KEY == cache->entries[i].key) {
 				ret = &cache->entries[i];
 				break;
 			}
 		}
+	}
 
-		/* If no existing entry was found, use the first empty slot. */
-		if (NULL == ret) {
-			for (uint32_t i = 0u; i < (uint32_t)LLEXT_RES_CACHE_MAX_ENTRIES; i++) {
-				if (EMPTY_CACHE_KEY == cache->entries[i].key) {
-					ret = &cache->entries[i];
-					break;
-				}
+	if (NULL == ret) {
+		/* No existing entry and no empty slot.
+		 * LRU eviction: Find the entry with the lowest (oldest) last_access timestamp. */
+		ret = &cache->entries[0];
+		for (uint32_t i = 1u; i < (uint32_t)LLEXT_RES_CACHE_MAX_ENTRIES; i++) {
+			if (cache->entries[i].last_access < ret->last_access) {
+				ret = &cache->entries[i];
 			}
 		}
-
-		if (NULL == ret) {
-			/* No existing entry and no empty slot.
-			 * LRU eviction: Find the entry with the lowest (oldest) last_access timestamp. */
-			ret = &cache->entries[0];
-			for (uint32_t i = 1u; i < (uint32_t)LLEXT_RES_CACHE_MAX_ENTRIES; i++) {
-				if (cache->entries[i].last_access < ret->last_access) {
-					ret = &cache->entries[i];
-				}
-			}
 #if defined(LLEXT_RES_CACHE_ENABLE_STATS)
-			evicted = true;
+		cache->stats.evictions++;
 #endif
-		}
+	}
 
-		/* Set the entry's fields and store the data. */
-		ret->key = key;
-		ret->size = size;
-		ret->last_access = get_next_access_timestamp(cache);
-		(void)memcpy(ret->data, data, size);
+	/* Empty the entry: the caller overwrites its data, so the data no longer matches any key. */
+	ret->key = EMPTY_CACHE_KEY;
+	ret->size = 0;
+	ret->last_access = 0;
 
+	return ret;
+}
+
+struct llext_res_cache_entry *LLEXT_RES_CACHE_commit(struct llext_res_cache *cache,
+                                                     struct llext_res_cache_entry *entry,
+                                                     llext_res_cache_entry_key key, size_t size) {
+	struct llext_res_cache_entry *ret = NULL;
+
+	if (size <= (size_t)LLEXT_RES_CACHE_ENTRY_DATA_SIZE) {
+		entry->key = key;
+		entry->size = size;
+		entry->last_access = get_next_access_timestamp(cache);
+		ret = entry;
 #if defined(LLEXT_RES_CACHE_ENABLE_STATS)
-		/* Update statistics */
 		cache->stats.puts++;
-		if (true == evicted) {
-			cache->stats.evictions++;
-		}
 #endif
+	}
+
+	return ret;
+}
+
+struct llext_res_cache_entry *LLEXT_RES_CACHE_put(struct llext_res_cache *cache, llext_res_cache_entry_key key,
+                                                  const void *data, size_t size) {
+	struct llext_res_cache_entry *ret = NULL;
+
+	/* Check the size before the reservation, so that a put that cannot store its data keeps the cache unchanged. */
+	if (size <= (size_t)LLEXT_RES_CACHE_ENTRY_DATA_SIZE) {
+		struct llext_res_cache_entry *entry = LLEXT_RES_CACHE_reserve(cache, key);
+		(void)memcpy(entry->data, data, size);
+		ret = LLEXT_RES_CACHE_commit(cache, entry, key, size);
 	}
 
 	return ret;
@@ -236,7 +257,7 @@ llext_res_cache_entry_key LLEXT_RES_CACHE_generate_key(int32_t resource_id, int6
 	 * as EMPTY_CACHE_KEY to mark empty cache slots. */
 	int32_t rid_inc = resource_id + 1;
 	uintptr_t resource_key = (uintptr_t)rid_inc;
-	uintptr_t offset_part = (uintptr_t)aligned_u & 0xFFFFFFu;
+	uintptr_t offset_part = (uintptr_t)aligned_u & CACHE_KEY_OFFSET_MASK;
 	llext_res_cache_entry_key key = (resource_key << 24U) | offset_part;
 	return key;
 }

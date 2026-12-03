@@ -52,24 +52,28 @@ The configuration header will automatically include this file if it exists (via 
 
 The cache is allocated statically and its RAM usage is determined at compile time by two parameters: the number of entries (`LLEXT_RES_CACHE_MAX_ENTRIES`) and the block size (`LLEXT_RES_CACHE_ENTRY_DATA_SIZE`).
 
-Each cache entry uses:
+The data of each cache entry starts at a multiple of 32 bytes, so a file system driver can transfer a block by DMA straight into it.
+On a 32-bit target, each cache entry uses:
 
 ```
-sizeof(llext_res_cache_entry) = LLEXT_RES_CACHE_ENTRY_DATA_SIZE + 12 bytes  (key + size + last_access)
+sizeof(llext_res_cache_entry) = LLEXT_RES_CACHE_ENTRY_DATA_SIZE + 12 bytes (key + size + last_access),
+                                rounded up to a multiple of 32 bytes
 ```
 
 Total cache RAM:
 
 ```
-Total = LLEXT_RES_CACHE_MAX_ENTRIES × (LLEXT_RES_CACHE_ENTRY_DATA_SIZE + 12) + 4 bytes (access_counter)
-        + 20 bytes (statistics, if LLEXT_RES_CACHE_ENABLE_STATS is defined)
+Total = LLEXT_RES_CACHE_MAX_ENTRIES × sizeof(llext_res_cache_entry)
+        + 32 bytes (access_counter, statistics if LLEXT_RES_CACHE_ENABLE_STATS is defined, and padding)
 ```
+
+A cache miss reads the block straight into the cache entry that stores it, so the loader uses no other block buffer.
 
 | Entries | Block size | RAM usage           |
 |---------|------------|---------------------|
-| 5       | 128 B      | 704 B               |
-| 16      | 256 B      | ~4.2 KB             |
-| 32      | 256 B      | ~8.4 KB             |
+| 5       | 128 B      | 832 B               |
+| 16      | 256 B      | ~4.5 KB             |
+| 32      | 256 B      | ~9.0 KB             |
 
 ### Sizing Guidelines
 
@@ -96,7 +100,7 @@ To retrieve cache statistics from Managed Code, refer to the ``ExternalResources
 
 - MicroEJ Architecture 8.0 or higher
 - MicroEJ Pack FS 6.0 or higher and AbstractionLayer-FS-Generic 2.2.0
-- AbstractionLayer-Essentials 1.0.0 or higher
+- AbstractionLayer-CORE 1.0.0 or higher
 
 # Validation
 
@@ -108,7 +112,7 @@ Here is a non exhaustive list of tested environments:
   - VEEPort-Linux 3.3.1 (LLFS over FS POSIX back-end)
 - C Modules:
   - AbstractionLayer-FS-Generic 2.2.0
-  - AbstractionLayer-Essentials 1.0.0
+  - AbstractionLayer-CORE 1.0.0
 
 # MISRA Compliance
 
@@ -118,8 +122,11 @@ It has been verified with Cppcheck v2.19. Here is the list of deviations from MI
 | Deviation  | Category | Justification                                                                                     |
 |:----------:|:--------:|:------------------------------------------------------------------------------------------------- |
 |  Rule 2.5  | Advisory | A macro can be defined at API level and not used by the application.                              |
+|  Rule 8.7  | Advisory | The `LLEXT_RES_*` functions are the LLAPI of the Core Engine, and Java calls the `LLEXT_RES_CACHE_debug_*` functions. The analysis does not see these callers. |
+| Rule 10.4  | Required | Both operands are essentially unsigned: the macro expands to an unsigned literal.                 |
 | Rule 11.5  | Advisory | `void*` to `uint8_t*` cast required by LLFS read API.                                            |
 | Rule 15.1  | Advisory | Used to favor a linear code progression and single exit point functions.                          |
+| Rule 17.3  | Mandatory | `_Static_assert` is a C11 keyword, which the analysis reads as an implicit function call in C99. |
 | Rule 19.2  | Advisory | `FS_worker_param_t` is a union defined in external `fs_helper.h` API.                            |
 | Rule 21.6  | Required | Used for debug trace logging via `printf`.                                                        |
 | Rule 21.15 | Required | Both pointers point to `char` type, compatible for `memcpy`.                                      |
@@ -190,10 +197,11 @@ When `LLEXT_RES_read()` is called, the implementation selects one of three paths
   +-----------+  +---------------------+
   | Cache HIT |  | Cache MISS          |
   | memcpy()  |  | LLFS seek           |
-  | from      |  | LLFS read           |
-  | cached    |  | CACHE_put(key,block)|
-  | block     |  | memcpy(requested    |
-  +-----------+  |   portion)          |
+  | from      |  | CACHE_reserve(key)  |
+  | cached    |  | LLFS read into entry|
+  | block     |  | CACHE_commit(key)   |
+  +-----------+  | memcpy(requested    |
+                 |   portion)          |
       |          +---------------------+
       v              |
   +-------------------+
@@ -205,7 +213,9 @@ When `LLEXT_RES_read()` is called, the implementation selects one of three paths
 
 **Key points:**
 - On a **cache hit**, no LLFS call is made at all: data is copied from the cached block and only `virtual_pos` is updated.
-- On a **cache miss**, an entire block-sized chunk is read from storage (starting at the block-aligned offset), stored in the cache, and the requested portion is copied out.
+- Each open resource remembers the cache entry of its last cached read. A read that stays in that block is served from it with no key generation and no cache lookup, as long as the entry still holds the same key.
+- A read that reaches the end of the file returns the bytes up to the end of the file from the cached last block, and a read at the end of the file returns `LLEXT_RES_EOF` with no LLFS call.
+- On a **cache miss**, an entire block-sized chunk is read from storage (starting at the block-aligned offset) straight into a cache entry, and the requested portion is copied out. The data is copied once only. If the read fails, the entry stays empty.
 - Requests that **span multiple blocks** or exceed the **16 MB cacheable offset limit** (24-bit offset field in the cache key) bypass the cache entirely to avoid complexity and key collisions.
 
 ## Resource Table

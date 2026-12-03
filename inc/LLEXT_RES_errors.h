@@ -8,7 +8,7 @@
  * @file
  * @brief LLEXT_RES error definitions.
  * @author MicroEJ Developer Team
- * @version 1.0.0
+ * @version 1.1.0
  */
 
 #ifndef LLEXT_RES_ERRORS_H

@@ -10,7 +10,7 @@
  * @file
  * @brief LLEXT_RES API implementation using LLFS filesystem APIs with LRU cache.
  * @author MicroEJ Developer Team
- * @version 1.0.0
+ * @version 1.1.0
  */
 
 /*
@@ -125,8 +125,82 @@ end:
 }
 
 /**
- * @brief Reads an entire cache block from file and stores it in cache,
+ * @brief Copies the requested portion of a cached block to the output buffer, and remembers the entry for the next
+ * read of the resource.
+ *
+ * The entry may hold less than a full block when the file ends inside the block. The copy then stops at the end of
+ * the file, as a read from the file would.
+ *
+ * @param slot the resource slot index
+ * @param buf output buffer
+ * @param[in,out] size requested size on input, actual bytes read on output
+ * @param current_pos the current virtual file position
+ * @param block_offset the offset within the cache block. It must be lower than the size of the entry.
+ * @param entry the cache entry that holds the block
+ */
+static void copy_from_entry(int32_t slot, void *buf, int32_t *size, int64_t current_pos, size_t block_offset,
+                            struct llext_res_cache_entry *entry) {
+	/* Bytes available from the requested offset to the end of the data held */
+	size_t available = entry->size - block_offset;
+	/* Return the lesser of what was requested and what is available */
+	size_t copy_size = ((size_t)*size < available) ? (size_t)*size : available;
+
+	(void)memcpy(buf, &entry->data[block_offset], copy_size);
+	*size = (int32_t)copy_size;
+
+	/* Update virtual position - no need to sync LLFS position,
+	 * it will be synced lazily on the next I/O operation */
+	llext_res_g_resources[slot].virtual_pos = current_pos + (int64_t)copy_size;
+	llext_res_g_resources[slot].last_entry = entry;
+	llext_res_g_resources[slot].last_key = entry->key;
+}
+
+/**
+ * @brief Serves a read from the cache entry of the last cached read of the resource, with no key generation and no
+ * cache lookup.
+ *
+ * Sequential reads mostly stay in the block of the previous read. The entry is used only while it still holds the key
+ * recorded at the last read: an entry evicted or invalidated since then holds another key, and the read then takes
+ * the normal cache path.
+ *
+ * @param slot the resource slot index
+ * @param buf output buffer
+ * @param[in,out] size requested size on input, actual bytes read on output
+ * @param current_pos the current virtual file position (lower than CACHE_MAX_OFFSET)
+ * @return true if the read was served, false if the caller must use the normal cache path
+ */
+static bool read_last_entry(int32_t slot, void *buf, int32_t *size, int64_t current_pos) {
+	bool served = false;
+	struct llext_res_cache_entry *entry = llext_res_g_resources[slot].last_entry;
+	llext_res_cache_entry_key last_key = llext_res_g_resources[slot].last_key;
+
+	if ((NULL != entry) && (last_key == entry->key)) {
+		/* The lower bits of the key hold the block-aligned offset of the block. */
+		uintptr_t block_offset = last_key & CACHE_KEY_OFFSET_MASK;
+		int64_t block_start = (int64_t)block_offset;
+		if (current_pos >= block_start) {
+			int64_t pos_delta = current_pos - block_start;
+			uint64_t pos_in_block = (uint64_t)pos_delta;
+			/* At least one byte past the position is held. A position at the end of the data of a full block
+			 * belongs to the next block. */
+			if (pos_in_block < (uint64_t)entry->size) {
+				LLEXT_RES_CACHE_touch(&g_cache, entry);
+				copy_from_entry(slot, buf, size, current_pos, (size_t)pos_in_block, entry);
+				LLEXT_DEBUG_TRACE("<< OK, bytes_read=%d (last entry)", __func__, __LINE__, *size);
+				served = true;
+			}
+		}
+	}
+
+	return served;
+}
+
+/**
+ * @brief Reads an entire cache block from file straight into a cache entry,
  *        then copies the requested portion to the output buffer.
+ *
+ * The block is read into the data of the entry that stores it, so a miss copies the data once only, from the entry
+ * to the output buffer. When the read fails, the entry stays empty: no entry holds the key of the failed block.
  *
  * @param slot the resource slot index
  * @param buf output buffer
@@ -140,8 +214,7 @@ end:
 static int32_t read_and_cache_block(int32_t slot, void *buf, int32_t *size,
                                     int64_t current_pos, int64_t block_start,
                                     size_t block_offset, llext_res_cache_entry_key cache_key) {
-	static unsigned char block_buf[CACHE_BLOCK_SIZE];
-	int32_t requested_size = *size;
+	struct llext_res_cache_entry *entry = NULL;
 	int32_t ret_code = LLEXT_RES_RETURN_CODE_ERROR_UNDEFINED;
 	int64_t remaining_in_file = 0;
 	int32_t read_size = 0;
@@ -149,7 +222,7 @@ static int32_t read_and_cache_block(int32_t slot, void *buf, int32_t *size,
 
 	LLEXT_DEBUG_TRACE("Cache MISS for key=0x%lx, block_start=%lld, block_offset=%zu, size=%d",
 	                  __func__, __LINE__, (unsigned long)cache_key, (long long)block_start,
-	                  block_offset, requested_size);
+	                  block_offset, *size);
 
 	/* Seek to block-aligned position */
 	{
@@ -171,11 +244,14 @@ static int32_t read_and_cache_block(int32_t slot, void *buf, int32_t *size,
 		read_size = (int32_t)remaining_in_file;
 	}
 
-	/* Read the entire block */
+	/* Get the entry that will store the block. It stays empty until the block is committed. */
+	entry = LLEXT_RES_CACHE_reserve(&g_cache, cache_key);
+
+	/* Read the entire block into the entry */
 	{
 		FS_write_read_t *read_params = (FS_write_read_t *)llfs_job.params;
 		read_params->file_id = llext_res_g_resources[slot].file_id;
-		read_params->data = block_buf;
+		read_params->data = entry->data;
 		read_params->length = read_size;
 		LLFS_File_IMPL_read_action(&llfs_job);
 
@@ -194,20 +270,17 @@ static int32_t read_and_cache_block(int32_t slot, void *buf, int32_t *size,
 		bytes_read = read_params->result;
 	}
 
-	/* Store entire block in cache */
-	{
-		const struct llext_res_cache_entry *cached_entry =
-			LLEXT_RES_CACHE_put(&g_cache, cache_key, block_buf, (size_t)bytes_read);
-		if (NULL == cached_entry) {
-			LLEXT_DEBUG_TRACE("WARNING: Failed to cache block at key=0x%lx",
-			                  __func__, __LINE__, (unsigned long)cache_key);
-		}
-		LLEXT_DEBUG_TRACE("Cached %d bytes at key=0x%lx (block_start=%lld)",
-		                  __func__, __LINE__, bytes_read, (unsigned long)cache_key,
-		                  (long long)block_start);
+	/* Make the block available to the next reads. Only the bytes read are stored. */
+	if (NULL == LLEXT_RES_CACHE_commit(&g_cache, entry, cache_key, (size_t)bytes_read)) {
+		LLEXT_DEBUG_TRACE("ERROR: Failed to cache block at key=0x%lx",
+		                  __func__, __LINE__, (unsigned long)cache_key);
+		goto end;
 	}
+	LLEXT_DEBUG_TRACE("Cached %d bytes at key=0x%lx (block_start=%lld)",
+	                  __func__, __LINE__, bytes_read, (unsigned long)cache_key,
+	                  (long long)block_start);
 
-	/* Extract the caller's requested portion from the block buffer.
+	/* Extract the caller's requested portion from the cache entry.
 	 *
 	 * The block was read starting at the block-aligned offset (block_start),
 	 * but the caller's actual position (current_pos) may be partway into the
@@ -224,17 +297,7 @@ static int32_t read_and_cache_block(int32_t slot, void *buf, int32_t *size,
 	 * available may be less than requested_size (partial read), or bytes_read
 	 * may not even reach block_offset (EOF). */
 	if ((size_t)bytes_read > block_offset) {
-		/* Bytes available from the requested offset to the end of what was read */
-		size_t available = (size_t)bytes_read - block_offset;
-		/* Return the lesser of what was requested and what is available */
-		size_t copy_size = ((size_t)requested_size < available)
-		                   ? (size_t)requested_size : available;
-		(void)memcpy(buf, &block_buf[block_offset], copy_size);
-		*size = (int32_t)copy_size;
-
-		/* Update virtual position - no need to sync LLFS position,
-		 * it will be synced lazily on the next I/O operation */
-		llext_res_g_resources[slot].virtual_pos = current_pos + (int64_t)copy_size;
+		copy_from_entry(slot, buf, size, current_pos, block_offset, entry);
 		LLEXT_DEBUG_TRACE("<< OK, bytes_read=%d (cached block of %d)",
 		                  __func__, __LINE__, *size, bytes_read);
 		ret_code = LLEXT_RES_OK;
@@ -268,9 +331,11 @@ static int32_t read_cached_block(int32_t slot, void *buf, int32_t *size,
                                  int64_t current_pos, size_t block_offset,
                                  llext_res_cache_entry_key cache_key) {
 	int32_t ret_code = LLEXT_RES_RETURN_CODE_ERROR_UNDEFINED;
-	int32_t requested_size = *size;
-	size_t required_cached_size = block_offset + (size_t)requested_size;
-	const struct llext_res_cache_entry *entry =
+	/* An entry that holds at least one byte past the position serves the read. It holds a full block, or the part of
+	 * the block up to the end of the file: the read then returns the bytes up to the end of the file, with no need to
+	 * read the block again. */
+	size_t required_cached_size = block_offset + 1U;
+	struct llext_res_cache_entry *entry =
 		LLEXT_RES_CACHE_get(&g_cache, cache_key, required_cached_size);
 
 	if (NULL != entry) {
@@ -278,10 +343,8 @@ static int32_t read_cached_block(int32_t slot, void *buf, int32_t *size,
 		 * Only update virtual_pos, NO LLFS call needed. The real LLFS file
 		 * position will be synced lazily on the next cache miss or direct read. */
 		LLEXT_DEBUG_TRACE("Cache HIT for key=0x%lx, block_offset=%zu, size=%d",
-		                  __func__, __LINE__, (unsigned long)cache_key, block_offset, requested_size);
-		(void)memcpy(buf, &entry->data[block_offset], (size_t)requested_size);
-		llext_res_g_resources[slot].virtual_pos = current_pos + (int64_t)requested_size;
-		*size = requested_size;
+		                  __func__, __LINE__, (unsigned long)cache_key, block_offset, *size);
+		copy_from_entry(slot, buf, size, current_pos, block_offset, entry);
 		ret_code = LLEXT_RES_OK;
 	} else {
 		/* Cache miss - read entire block from block-aligned offset */
@@ -381,6 +444,8 @@ RES_ID LLEXT_RES_open(const char *path) {
 	llext_res_g_resources[slot].file_id = file_id;
 	llext_res_g_resources[slot].file_size = fsize;
 	llext_res_g_resources[slot].virtual_pos = 0;
+	llext_res_g_resources[slot].last_entry = NULL;
+	llext_res_g_resources[slot].last_key = 0U;
 	llext_res_g_resources[slot].in_use = LLEXT_RES_SLOT_USED;
 
 	LLEXT_DEBUG_TRACE("File opened. Size: %lld bytes", __func__, __LINE__, (long long)fsize);
@@ -415,6 +480,8 @@ int32_t LLEXT_RES_close(RES_ID resourceId) {
 	llext_res_g_resources[slot].in_use = LLEXT_RES_SLOT_FREE;
 	llext_res_g_resources[slot].file_size = 0;
 	llext_res_g_resources[slot].virtual_pos = 0;
+	llext_res_g_resources[slot].last_entry = NULL;
+	llext_res_g_resources[slot].last_key = 0U;
 
 #if !defined(LLEXT_RES_CACHE_DISABLE_CACHE)
 	{
@@ -466,9 +533,17 @@ int32_t LLEXT_RES_read(RES_ID resourceId, void *buf, int32_t *size) {
 		bool spans_blocks = ((size_t)*size > available_in_block);
 		bool beyond_cache_range = (current_pos >= CACHE_MAX_OFFSET);
 
-		if (spans_blocks || beyond_cache_range) {
+		if (current_pos >= llext_res_g_resources[slot].file_size) {
+			/* Nothing to read: the file ends at or before the position. No LLFS call needed. */
+			*size = 0;
+			LLEXT_DEBUG_TRACE("<< EOF (position at end of file)", __func__, __LINE__);
+			ret_code = LLEXT_RES_EOF;
+		} else if (spans_blocks || beyond_cache_range) {
 			/* Request spans multiple blocks or exceeds cacheable offset range - read directly */
 			ret_code = read_bypassing_cache(slot, buf, size, current_pos);
+		} else if (true == read_last_entry(slot, buf, size, current_pos)) {
+			/* Served from the block of the previous read */
+			ret_code = LLEXT_RES_OK;
 		} else {
 			/* Request fits within a single block - use cache */
 			llext_res_cache_entry_key cache_key = LLEXT_RES_CACHE_generate_key(resourceId, current_pos);

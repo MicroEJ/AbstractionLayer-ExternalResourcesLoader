@@ -8,7 +8,7 @@
  * @file
  * @brief Compile-time configuration options for the external resource loader cache.
  * @author MicroEJ Developer Team
- * @version 1.0.0
+ * @version 1.1.0
  */
 
 #ifndef LLEXT_RES_CACHE_CONFIGURATION_H

@@ -8,7 +8,7 @@
  * @file
  * @brief Utility functions for the LLEXT_RES external resource loader.
  * @author MicroEJ Developer Team
- * @version 1.0.0
+ * @version 1.1.0
  */
 
 #ifndef LLEXT_RES_UTILS_H
@@ -26,6 +26,7 @@ extern "C" {
 #include <stdbool.h>
 
 #include "LLEXT_RES_cache_configuration.h"
+#include "LLEXT_RES_cache.h"
 #include "LLEXT_RES_impl.h"
 
 /* -----------------------------------------------------------------------------
@@ -49,12 +50,19 @@ _Static_assert(LLEXT_MAX_OPEN_RESOURCES <= 254,
 
 /**
  * @brief Structure to track an opened resource
+ *
+ * last_entry and last_key sit next to the 32-bit members, in the space that the alignment of the 64-bit members
+ * leaves free, so that they add no RAM on a 32-bit target.
  */
 typedef struct {
-	int32_t file_id;     /**< LLFS file descriptor */
-	int64_t file_size;   /**< Total file size in bytes */
-	int64_t virtual_pos; /**< Virtual file position (deferred from LLFS to avoid seeks on cache hits) */
-	uint8_t in_use;      /**< Flag: LLEXT_RES_SLOT_FREE or LLEXT_RES_SLOT_USED */
+	int32_t file_id;                          /**< LLFS file descriptor */
+	struct llext_res_cache_entry *last_entry; /**< Cache entry of the last cached read, or NULL */
+	int64_t file_size;                        /**< Total file size in bytes */
+	int64_t virtual_pos;                      /**< Virtual file position (deferred from LLFS to avoid seeks on cache
+	                                           * hits) */
+	llext_res_cache_entry_key last_key;       /**< Key of last_entry at the last cached read. The entry is valid for
+	                                           * this resource only while it still holds this key. */
+	uint8_t in_use;                           /**< Flag: LLEXT_RES_SLOT_FREE or LLEXT_RES_SLOT_USED */
 } resource_entry;
 
 /* -----------------------------------------------------------------------------
